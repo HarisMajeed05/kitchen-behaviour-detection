@@ -96,9 +96,9 @@ Licences as far as I know them, please check before any commercial use.
 
 I used Claude for the implementation.
 
-**Mine:** the task spec (everything local, no cloud vision APIs, videos never sent anywhere), the choice of trackers and models to compare, the pipeline design, picking thresholds from frames I looked at, reviewing every overlay and finding the wrong gloves and sleeve labels that led to the second round of fixes, the sleeve and multi-person decisions, the separate hand washing test, and this README.
+**Mine:** the task spec (everything local, no cloud vision APIs, videos never sent anywhere), the choice of trackers and models to compare, the pipeline design, picking thresholds from frames I looked at, reviewing every overlay and finding the wrong gloves and sleeve labels that led to the second round of fixes, the sleeve and multi-person decisions, the separate hand washing test.
 
-**Claude's:** writing the code and running the tracker and threshold experiments I asked for.
+**Claude's:** writing the code and running the tracker and threshold experiments I asked for, and this README.
 
 ## Files
 
