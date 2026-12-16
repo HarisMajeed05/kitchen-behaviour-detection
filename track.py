@@ -1,12 +1,10 @@
-"""Run YOLO person detection plus a tracker on a video and score the result without labels.
-
-Score (higher is better), documented here and in NOTES.md:
-    score = 100 * coverage * (1 - short_frac) * (1 - switch_frac)
-    coverage    = min(1, tracked people per frame / raw detector people per frame)
-    short_frac  = tracks shorter than 1 second / unique ids
-    switch_frac = id switch proxy / unique ids (capped at 1)
-I always keep the raw numbers next to the score.
-"""
+# YOLO person detection plus a tracker, scored without labels. run.py reuses the Detector and Lane from here.
+#
+# score = 100 * coverage * (1 - short_frac) * (1 - switch_frac)
+#   coverage    = min(1, tracked people per frame / raw detector people per frame)
+#   short_frac  = tracks shorter than 1 s / unique ids
+#   switch_frac = id switch proxy / unique ids (max 1)
+# the raw numbers are always logged next to the score, see NOTES.md
 import argparse
 import dataclasses
 import inspect
@@ -22,7 +20,9 @@ import pandas as pd
 import torch
 
 PERSON_CLASS = 0  # COCO id for person
-CONF_FLOOR = 0.10  # I cache detections down to this score and filter up later with --conf
+CONF_FLOOR = 0.10  # detections are cached down to this score and filtered later with --conf
+DEVICE = 0 if torch.cuda.is_available() else "cpu"
+HALF = torch.cuda.is_available()
 
 # BoxMOT tracker name -> (class name, config class name)
 BOXMOT = {
@@ -39,8 +39,8 @@ BOXMOT = {
 # Ultralytics built in trackers are named ul-<yaml name>, for example ul-bytetrack
 ULTRA = {"ul-bytetrack", "ul-botsort", "ul-ocsort", "ul-deepocsort", "ul-tracktrack", "ul-fasttrack"}
 
-# My tuned settings from the search on 003 and 001. HybridSORT is the winner, the other two are the runners up.
-# I keep ReID off because people in the same black shirt and apron look alike at this resolution.
+# settings from my search on 003 and 001. hybridsort won, the other two came next.
+# reid stays off, people in the same black shirt and apron look alike at this resolution
 TUNED = {
     "hybridsort": {"params": {"use_byte": True}, "no_reid": True, "conf": 0.15},
     "ocsort": {"params": {"use_byte": True, "max_age": 90}},
@@ -69,8 +69,7 @@ def parse_value(text):
 
 
 class Detector:
-    """YOLO person detector, optionally run on overlapping slices for small people."""
-
+    # YOLO person detector, can also run on overlapping slices (i dropped that, see NOTES.md)
     def __init__(self, weights, imgsz, slices):
         from ultralytics import YOLO
         self.model = YOLO(weights)
@@ -79,7 +78,7 @@ class Detector:
 
     def _predict(self, images):
         res = self.model.predict(images, classes=[PERSON_CLASS], imgsz=self.imgsz, conf=CONF_FLOOR,
-                                 device=0, half=True, verbose=False)
+                                 device=DEVICE, half=HALF, verbose=False)
         return [np.c_[r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy(), r.boxes.cls.cpu().numpy()]
                 for r in res]
 
@@ -177,8 +176,7 @@ def make_tracker(args):
 
 
 class Lane:
-    """One tracker plus the offset that keeps IDs unique after a scene cut reset."""
-
+    # one tracker per tile. after a scene cut reset the ids start above the old ones so they stay unique
     def __init__(self, args, tile):
         self.tracker = make_tracker(args)
         self.tile = tile
@@ -245,7 +243,7 @@ def load_cache(path, n):
 
 
 def compute_metrics(rows, n_frames, raw_total, fps, cut_frames):
-    """Proxy metrics from the per frame rows (frame, id, x1, y1, x2, y2, conf, tile)."""
+    # proxy metrics from the per frame rows (frame, id, x1, y1, x2, y2, conf, tile)
     df = pd.DataFrame(rows, columns=["frame", "id", "x1", "y1", "x2", "y2", "conf", "tile"])
     m = {"frames": n_frames, "cuts": len(cut_frames), "raw_per_frame": raw_total / max(n_frames, 1)}
     if df.empty:
@@ -270,7 +268,7 @@ def compute_metrics(rows, n_frames, raw_total, fps, cut_frames):
 
 
 def dup_rate(df):
-    """Share of boxes that are at least 90 percent inside another box of the same frame (duplicates or heavy occlusion)."""
+    # share of boxes that sit at least 90 percent inside another box of the same frame
     dup = 0
     for _, f in df.groupby("frame"):
         if len(f) < 2:
@@ -287,7 +285,7 @@ def dup_rate(df):
 
 
 def switch_proxy(df, last_frame, cut_frames, gap=10):
-    """A track ends and another starts within gap frames and about half a body height away."""
+    # counts a track that ends and another one that starts within `gap` frames and half a body height away
     g = df.sort_values("frame").groupby("id")
     first, last = g.first(), g.last()
     cuts = np.array(sorted(cut_frames))

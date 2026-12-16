@@ -1,8 +1,7 @@
-"""Full pipeline for one video: tracking, per person features, the four behaviours, result CSV and overlay.
-
-    python run.py --video data/002.mp4 --output outputs
-"""
+# one video in, result csv out: tracking, per person features, the four behaviours, review sheet, overlay
+#   python run.py --video data/002.mp4 --output outputs
 import argparse
+import csv
 import re
 import time
 from argparse import Namespace
@@ -16,9 +15,9 @@ import torch
 import behaviours as B
 import track
 
-SAMPLE_STEP = 4  # I look at every 4th frame, that is about 7 samples per second
+SAMPLE_STEP = 4  # every 4th frame, about 7 samples a second
 ACTION_CLIP = 16
-ACTION_STRIDE = 2  # run the action model every 2nd sample
+ACTION_STRIDE = 2  # the action model runs on every 2nd sample
 EMBEDDER_TAGS = ["openclip:ViT-B-16:laion2b_s34b_b88k", "siglip:google/siglip-base-patch16-224"]
 
 
@@ -32,7 +31,7 @@ def iou_matrix(a, b):
 
 
 def match_pose(boxes, pose_boxes, thresh=0.25):
-    """Greedy match of tracked boxes to pose boxes by IoU, returns the pose index for each box or -1."""
+    # greedy iou match, gives the pose index for every tracked box or -1
     out = [-1] * len(boxes)
     if len(boxes) == 0 or len(pose_boxes) == 0:
         return out
@@ -58,7 +57,7 @@ def open_video(path):
 
 
 def extract(video, out_dir, args):
-    """Track every frame and compute person features on every SAMPLE_STEP frame. Cached per video."""
+    # tracks every frame, then computes person features on every SAMPLE_STEP frame. cached per video
     from ultralytics import YOLO
     cache = out_dir / f"feat_{video.stem}.npz"
     if cache.exists() and not args.refresh:
@@ -79,13 +78,13 @@ def extract(video, out_dir, args):
     wash_ids = [i for i, l in enumerate(action.labels) if "washing hands" in l]
     print(f"extracting {video.name}: {stop - start} frames, {len(rects)} tile(s), washing class ids {wash_ids}")
 
-    rec = {k: [] for k in ("frame", "gid", "box", "kp", "vis", "skin", "ref", "motion")}
+    rec = {k: [] for k in ("frame", "gid", "box", "kp", "vis")}
     pending = {r: [] for r in B.REGIONS}  # crops waiting for the embedders
     emb = [{r: [] for r in B.REGIONS} for _ in embedders]
     act_rows, act_index = [], []
     trk, cuts = [], []
     buffers, last_seen = {}, {}
-    prev_sig, prev_gray, sample_no, t0 = None, None, 0, time.time()
+    prev_sig, sample_no, t0 = None, 0, time.time()
 
     def flush():
         if not pending["upper"]:
@@ -101,32 +100,31 @@ def extract(video, out_dir, args):
         if not ok:
             break
         sig = track.frame_signature(frame)
-        if prev_sig is not None and float(np.abs(sig - prev_sig).mean()) > 30.0:
+        if prev_sig is not None and float(np.abs(sig - prev_sig).mean()) > 30.0:  # scene cut
             cuts.append(i)
             for lane in lanes:
                 lane.reset()
             buffers.clear()
             last_seen.clear()
-            prev_gray = None
         prev_sig = sig
 
-        persons = []  # (gid, global box, conf, tile)
+        persons = []  # (gid, box in frame coordinates, conf)
         for lane, (x0, y0, x1, y1) in zip(lanes, rects):
             crop = frame[y0:y1, x0:x1]
             d = detector(crop)
             d = d[d[:, 4] >= tuned["conf"]][:, :6]
             for uid, bx1, by1, bx2, by2, conf in lane.update(d, crop):
                 gid = lane.tile * 1_000_000 + int(uid)
-                persons.append((gid, np.array([bx1 + x0, by1 + y0, bx2 + x0, by2 + y0]), float(conf), lane.tile))
+                persons.append((gid, np.array([bx1 + x0, by1 + y0, bx2 + x0, by2 + y0]), float(conf)))
                 trk.append((i, gid, bx1 + x0, by1 + y0, bx2 + x0, by2 + y0, conf))
 
         if (i - start) % SAMPLE_STEP:
             continue
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         if persons:
             pboxes, pkps = [], []
             for (x0, y0, x1, y1) in rects:
-                r = pose.predict(frame[y0:y1, x0:x1], imgsz=960, conf=0.2, device=0, half=True, verbose=False)[0]
+                r = pose.predict(frame[y0:y1, x0:x1], imgsz=960, conf=0.2, device=track.DEVICE, half=track.HALF,
+                                 verbose=False)[0]
                 if r.keypoints is not None and len(r.boxes):
                     k = r.keypoints.data.cpu().numpy().copy()
                     k[:, :, 0] += x0
@@ -138,12 +136,9 @@ def extract(video, out_dir, args):
                     pkps += list(k)
             match = match_pose([p[1] for p in persons], pboxes)
             todo = []
-            for (gid, box, conf, tile), m in zip(persons, match):
+            for (gid, box, conf), m in zip(persons, match):
                 kp = pkps[m] if m >= 0 else np.zeros((17, 3), np.float32)
                 crops, vis = B.person_regions(frame, box, kp)
-                sw = float(np.linalg.norm(kp[B.L_SH, :2] - kp[B.R_SH, :2])) if kp[B.L_SH, 2] > B.KC and kp[B.R_SH, 2] > B.KC else 0.0
-                skin, has_ref = B.arm_cues(frame, kp, sw) if m >= 0 else (np.full(4, np.nan, np.float32), False)
-                mot = B.hand_motion(prev_gray, gray, kp, box)
                 for r in B.REGIONS:
                     pending[r].append(crops[r])
                 rec["frame"].append(i)
@@ -151,9 +146,6 @@ def extract(video, out_dir, args):
                 rec["box"].append(box)
                 rec["kp"].append(kp)
                 rec["vis"].append([vis["head"], vis["hand_l"], vis["hand_r"], vis["arm_l"], vis["arm_r"], vis["torso"]])
-                rec["skin"].append(skin)
-                rec["ref"].append(has_ref)
-                rec["motion"].append(mot)
                 # rolling clip of this person for the action model
                 side = 1.15 * max(box[2] - box[0], box[3] - box[1])
                 buffers.setdefault(gid, deque(maxlen=ACTION_CLIP)).append(
@@ -172,7 +164,6 @@ def extract(video, out_dir, args):
                     clips.append(np.stack([frames[k] for k in np.linspace(0, len(frames) - 1, ACTION_CLIP).round().astype(int)]))
                 act_rows.append(action.logits(clips))
                 act_index += [r for r, _ in part]
-        prev_gray = gray.astype(np.float32)
         sample_no += 1
         if len(pending["upper"]) >= 480:
             flush()
@@ -186,8 +177,7 @@ def extract(video, out_dir, args):
            "step": np.int64(SAMPLE_STEP), "cuts": np.array(cuts, np.int64), "trk": np.array(trk, np.float32).reshape(-1, 7),
            "rec_frame": np.array(rec["frame"], np.int64), "rec_gid": np.array(rec["gid"], np.int64),
            "rec_box": np.array(rec["box"], np.float32).reshape(R, 4), "rec_kp": np.array(rec["kp"], np.float32).reshape(R, 17, 3),
-           "rec_vis": np.array(rec["vis"], np.float32).reshape(R, 6), "rec_skin": np.array(rec["skin"], np.float32).reshape(R, 4),
-           "rec_ref": np.array(rec["ref"], bool), "rec_motion": np.array(rec["motion"], np.float32).reshape(R, 2),
+           "rec_vis": np.array(rec["vis"], np.float32).reshape(R, 6),
            "models": np.array([e.tag for e in embedders]), "wash_ids": np.array(wash_ids, np.int64)}
     act = np.full((R, len(action.labels)), np.nan, np.float16)
     if act_rows:
@@ -201,12 +191,12 @@ def extract(video, out_dir, args):
     return out
 
 
-HAND_VERSION = 5  # bump this when the head or hand crops change, the cache is then extended again
+HAND_VERSION = 5  # bump when the head or hand crops change, the cache is then extended again
 HAND_REGIONS = ["head", "hand_tl", "hand_tr"]
 
 
 def extend(F, video, out_dir):
-    """Add the head and hand crop embeddings and the forearm skin cue to a cached video, using the stored keypoints."""
+    # second pass over the video with the stored keypoints: head and hand embeddings plus the forearm skin cue
     cache = out_dir / f"feat_{video.stem}.npz"
     if "hand_ver" in F and int(F["hand_ver"]) == HAND_VERSION:
         return F
@@ -218,7 +208,7 @@ def extend(F, video, out_dir):
     order = np.argsort(F["rec_frame"], kind="stable")
     wanted = F["rec_frame"][order]
     pos, i = -1, 0
-    while i < R:  # I read forward and never seek, seeking drops frames near the end of some files
+    while i < R:  # read forward, never seek. seeking drops frames near the end of some files
         ok = cap.grab()
         if not ok:
             raise SystemExit(f"video ended early at frame {pos + 1} while adding hand features to {video}")
@@ -241,9 +231,8 @@ def extend(F, video, out_dir):
         for name, lst in zip(HAND_REGIONS, crops):
             emb = np.concatenate([e.images(lst[j:j + 2000]) for j in range(0, R, 2000)])
             back = np.zeros_like(emb)
-            back[order] = emb  # the crops were made in frame order, I put them back in record order
+            back[order] = emb  # crops were made in frame order, put them back in record order
             F[f"emb{k}_{name}"] = back
-    F.pop("rec_hskin", None)
     F["rec_fskin"] = fskin
     F["hand_ver"] = np.int64(HAND_VERSION)
     np.savez_compressed(cache, **F)
@@ -258,7 +247,7 @@ COLUMNS = ["video_id", "behaviour", "state", "start_sec", "end_sec", "confidence
 
 
 def validate_rows(rows, duration, fps):
-    """Check one video's rows. Returns a list of problems, an empty list means the file is fine."""
+    # returns a list of problems, empty means the rows are fine
     problems = []
     tol = 1.0 / fps + 1e-3
     for beh in BEHAVIOURS:
@@ -284,7 +273,6 @@ def validate_rows(rows, duration, fps):
 
 
 def write_csv(path, rows):
-    import csv
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=COLUMNS)
         w.writeheader()
@@ -292,7 +280,6 @@ def write_csv(path, rows):
 
 
 def read_csv(path):
-    import csv
     with open(path, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     for r in rows:
@@ -301,30 +288,24 @@ def read_csv(path):
 
 
 def validate_file(csv_path, video_path):
-    """Validate a results CSV against the real length of the video. Returns the list of problems."""
     cap, n, fps, w, h = open_video(Path(video_path))
     cap.release()
     return validate_rows(read_csv(csv_path), n / fps, fps)
 
 
-def score_video(F, tc, aggregate_rule):
-    """Run the scoring and smoothing for all four behaviours. Returns rows, the timelines and the raw scores."""
-    rows, timelines, scores = [], {}, {}
-    stem = str(F["stem"]) if "stem" in F else "video"
+def score_video(F, tc, rule, video_id):
+    rows, scores = [], {}
     for beh in BEHAVIOURS:
         cfg = B.CONFIG[beh]
         p0, vis = B.person_scores(F, tc, beh)
         post = B.person_posteriors(F, p0, vis, cfg["temp"], cfg["eps"], cfg["vis_thr"])
-        frames, pa, w, seen = B.aggregate(F, post, vis, aggregate_rule, vis_thr=cfg["vis_thr"])
-        # not_visible only when nobody is detected at all for a long stretch, otherwise I keep the last known state
-        present = np.isin(frames, F["rec_frame"])
-        hidden = B.hidden_stretches(present, frames, F)
-        iv = B.to_intervals(beh, frames, pa, w, hidden, F, cfg["min_seg"])
+        frames, pa, _, seen = B.aggregate(F, post, vis, rule, vis_thr=cfg["vis_thr"])
+        # not_visible only when nobody is detected at all for a long stretch, otherwise the last state is held
+        hidden = B.hidden_stretches(np.isin(frames, F["rec_frame"]), F)
         scores[beh] = (p0, vis)
-        timelines[beh] = dict(frames=frames, p=B.fill_gaps(pa), hidden=hidden, intervals=iv)
-        for state, a, b, c in iv:
-            rows.append(dict(video_id=stem, behaviour=beh, state=state, start_sec=a, end_sec=b, confidence=c))
-    return rows, timelines, scores
+        for state, a, b, c in B.to_intervals(beh, frames, pa, hidden, F, cfg["min_seg"]):
+            rows.append(dict(video_id=video_id, behaviour=beh, state=state, start_sec=a, end_sec=b, confidence=c))
+    return rows, scores
 
 
 COLORS = {"T1": {"gloves": (60, 160, 60), "bare_hands": (60, 120, 230)},
@@ -342,26 +323,23 @@ def state_at(rows, beh, t):
     return rows[-1]["state"] if rows else ""
 
 
-def draw_timeline(rows, duration, width, row_h=14, t0=0.0, cursor=None):
-    """Four coloured strips, one per behaviour, with an optional cursor."""
+def draw_timeline(rows, duration, width, row_h=14):
+    # one coloured strip per behaviour
     img = np.full((row_h * 4 + 4, width, 3), 30, np.uint8)
     for i, beh in enumerate(BEHAVIOURS):
         y = 2 + i * row_h
         for r in rows:
             if r["behaviour"] != beh:
                 continue
-            x1 = int((r["start_sec"] - t0) / duration * width)
-            x2 = int((r["end_sec"] - t0) / duration * width)
+            x1 = int(r["start_sec"] / duration * width)
+            x2 = int(r["end_sec"] / duration * width)
             col = COLORS[beh].get(r["state"], NOT_VISIBLE)
             cv2.rectangle(img, (max(x1, 0), y), (min(max(x2, x1 + 1), width), y + row_h - 2), col, -1)
-    if cursor is not None:
-        x = int(np.clip((cursor - t0) / duration * width, 0, width - 1))
-        cv2.line(img, (x, 0), (x, img.shape[0] - 1), (255, 255, 255), 2)
     return img
 
 
-def write_overlay(video, F, rows, path, start, duration):
-    """overlay.mp4: boxes with IDs, the current state of T1 to T4 as text and a timeline strip with a moving cursor."""
+def write_overlay(video, F, rows, path):
+    # boxes with ids, current T1 to T4 state as text and a timeline strip with a moving cursor
     cap, n, fps, w, h = open_video(video)
     first = int(F["start"])
     last = first + int(F["n_frames"])
@@ -372,9 +350,8 @@ def write_overlay(video, F, rows, path, start, duration):
     vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (ow, oh + strip_h))
     if not vw.isOpened():
         raise SystemExit(f"could not open {path} for writing")
-    trk = F["trk"]
     by_frame = {}
-    for r in trk:
+    for r in F["trk"]:
         by_frame.setdefault(int(r[0]), []).append(r)
     total = (last - first) / fps
     base = draw_timeline(rows, total, ow)
@@ -403,17 +380,17 @@ def write_overlay(video, F, rows, path, start, duration):
 
 
 def review_crop(frame, F, r, beh):
-    """The crop a person would look at to judge this behaviour."""
+    # the crop a person would look at to judge this behaviour
     if beh == "T1":
-        hl, hr = B.hand_crops(frame, F["rec_kp"][r], F["rec_box"][r])[:2]
-        half = hl.shape[1] // 2  # both hands side by side, half of each crop is enough to judge
+        hl, hr = B.hand_crops(frame, F["rec_kp"][r], F["rec_box"][r])
+        half = hl.shape[1] // 2  # both hands side by side, half of each is enough
         return np.hstack([cv2.resize(c, (half, hl.shape[0])) for c in (hl, hr)])
     crops, _ = B.person_regions(frame, F["rec_box"][r], F["rec_kp"][r])
     return crops[{"T2": "upper", "T3": "head", "T4": "hands"}[beh]]
 
 
 def write_review(video, F, rows, scores, path, per_state=8):
-    """One image per video: the four timelines and example crops for every state, so I can check them by eye."""
+    # one image per video: the four timelines and some example crops for every state, to check by eye
     cap, n, fps, w, h = open_video(video)
     duration = int(F["n_frames"]) / fps
     width, cell = 1600, 200
@@ -440,14 +417,15 @@ def write_review(video, F, rows, scores, path, per_state=8):
                     im = cv2.resize(review_crop(frame, F, r, beh), (cell - 4, cell - 24))
                     x = j * cell
                     row[22:22 + im.shape[0], x:x + im.shape[1]] = im
-                    cv2.putText(row, f"{rec_t[r]:.0f}s id{int(F['rec_gid'][r]) % 1000000}", (x + 2, cell - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
+                    cv2.putText(row, f"{rec_t[r]:.0f}s id{int(F['rec_gid'][r]) % 1000000}", (x + 2, cell - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
             out.append(row)
     cap.release()
     cv2.imwrite(str(path), np.vstack(out), [cv2.IMWRITE_JPEG_QUALITY, 85])
 
 
 def slice_features(F, start_s, duration_s):
-    """Keep only the part of a cached video between start_s and start_s + duration_s."""
+    # keep only the part of a cached video between start_s and start_s + duration_s
     fps, n = float(F["fps"]), int(F["n_frames"])
     a = int(start_s * fps)
     b = n if duration_s <= 0 else min(n, int((start_s + duration_s) * fps))
@@ -468,7 +446,7 @@ def main():
     ap = argparse.ArgumentParser(description="Hand covering, sleeves, head covering and hand washing from a kitchen video.")
     ap.add_argument("--video", required=True, help="path to the input video")
     ap.add_argument("--output", default="outputs", help="output folder")
-    ap.add_argument("--aggregate", default="prominent", choices=["primary", "prominent", "vote", "sink"],
+    ap.add_argument("--aggregate", default="prominent", choices=["primary", "prominent", "vote"],
                     help="how several people become one result (default prominent)")
     ap.add_argument("--tiles", default="", help="split each frame into CxR tiles, for example 3x4")
     ap.add_argument("--overlay", action="store_true", help="also write overlay.mp4")
@@ -477,7 +455,7 @@ def main():
     ap.add_argument("--det-model", default="yolo11s.pt")
     ap.add_argument("--pose-model", default="yolo11s-pose.pt")
     ap.add_argument("--refresh", action="store_true", help="ignore the cached features")
-    ap.add_argument("--validate", action="store_true", help="only validate the CSV files already in the output folder")
+    ap.add_argument("--validate", action="store_true", help="only validate the csv already in the output folder")
     args = ap.parse_args()
     video = Path(args.video)
     out_dir = Path(args.output)
@@ -487,7 +465,7 @@ def main():
         raise SystemExit("--tiles must look like 3x4")
     open_video(video)[0].release()  # fails early with a clear message
     if not torch.cuda.is_available():
-        print("warning: no GPU found, running on the CPU. This works but is much slower.")
+        print("warning: no GPU found, running on the CPU. This should work but is much slower (I did not test it).")
     results = out_dir / "results"
     review = out_dir / "review"
     if args.validate:
@@ -502,23 +480,18 @@ def main():
 
     seg = args.start > 0 or args.duration > 0
     stem = video.stem + (f"_{int(args.start)}s_{int(args.duration)}s" if seg else "")
-    full = Namespace(**{**vars(args), "start": 0.0, "duration": 0.0})  # the cache always holds the whole video
+    full = Namespace(**{**vars(args), "start": 0.0, "duration": 0.0})  # the cache always covers the whole video
     F = extract(video, out_dir, full)
     F = extend(F, video, out_dir)
     if seg:
         F = slice_features(F, args.start, args.duration)
-    F["stem"] = np.array(video.stem)
     tc = B.TextCache([str(t) for t in F["models"]])
-    rows, timelines, scores = score_video(F, tc, args.aggregate)
-    cap, n, fps, w, h = open_video(video)
-    cap.release()
+    rows, scores = score_video(F, tc, args.aggregate, video.stem)
     duration = int(F["n_frames"]) / float(F["fps"])
     problems = validate_rows(rows, duration, float(F["fps"]))
     if problems:
         raise SystemExit("the result file would be invalid:\n  " + "\n  ".join(problems))
-    for r in rows:
-        r["video_id"] = video.stem
-    if seg:  # a segment must not end up in the results of the whole video
+    if seg:  # a segment must never end up in the results of the whole video
         csv_path = out_dir / f"segment_{stem}.csv"
         write_csv(csv_path, rows)
         write_review(video, F, rows, scores, review / f"segment_{stem}_review.jpg")
@@ -526,7 +499,7 @@ def main():
         csv_path = results / f"{stem}.csv"
         write_csv(csv_path, rows)
         write_review(video, F, rows, scores, review / f"{stem}_review.jpg")
-        # the combined file holds every per video file that sits in the results folder
+        # all_videos.csv is every per video file in the results folder
         combined = []
         for f in sorted(results.glob("*.csv")):
             if f.name != "all_videos.csv":
@@ -534,7 +507,7 @@ def main():
         write_csv(results / "all_videos.csv", combined)
     print(f"wrote {csv_path} ({len(rows)} intervals, validated)")
     if args.overlay:
-        write_overlay(video, F, rows, out_dir / "overlay.mp4", args.start, args.duration)
+        write_overlay(video, F, rows, out_dir / "overlay.mp4")
         print(f"wrote {out_dir / 'overlay.mp4'}")
 
 
