@@ -1,0 +1,13 @@
+# confidential videos and everything generated from them
+data/
+Dataset/
+outputs/
+
+# model weights
+*.pt
+
+__pycache__/
+*.pyc
+
+# any video, wherever it is
+*.mp4
