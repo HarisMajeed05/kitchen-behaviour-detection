@@ -5,6 +5,7 @@ import csv
 import re
 import time
 from argparse import Namespace
+from bisect import bisect_right
 from collections import deque
 from pathlib import Path
 
@@ -313,7 +314,6 @@ COLORS = {"T1": {"gloves": (60, 160, 60), "bare_hands": (60, 120, 230)},
           "T3": {"cap": (60, 160, 160), "bare_head": (170, 170, 60)},
           "T4": {"washing": (230, 160, 40), "not_washing": (110, 110, 110)}}
 NOT_VISIBLE = (60, 60, 60)
-LABELS = {"T1": "hands", "T2": "sleeves", "T3": "head", "T4": "washing"}
 
 
 def state_at(rows, beh, t):
@@ -338,43 +338,198 @@ def draw_timeline(rows, duration, width, row_h=14):
     return img
 
 
+# ---- overlay video. drawing only, nothing here changes the results
+
+NICE = {"gloves": "Gloves", "bare_hands": "Bare hands", "half_sleeve": "Short sleeves", "full_sleeve": "Long sleeves",
+        "cap": "Cap", "bare_head": "No cap", "washing": "Washing", "not_washing": "Not washing", "not_visible": "Not visible"}
+TITLES = {"T1": "Hands", "T2": "Sleeves", "T3": "Head", "T4": "Washing"}
+OUT_W = 1280
+SURE = 0.6  # elbow and wrist confidence needed before i draw them
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+
+
+def keypoints_at(F, samples, i):
+    # keypoints exist on every SAMPLE_STEP frame only, in between i interpolate them
+    frames, recs = samples
+    k = bisect_right(frames, i) - 1
+    step = int(F["step"])
+    if k < 0 or i - frames[k] >= step:
+        return None
+    kp = F["rec_kp"][recs[k]]
+    if k + 1 < len(frames) and frames[k + 1] - frames[k] == step:
+        t = (i - frames[k]) / step
+        nxt = F["rec_kp"][recs[k + 1]]
+        mixed = (1 - t) * kp + t * nxt
+        mixed[:, 2] = np.minimum(kp[:, 2], nxt[:, 2])
+        kp = mixed
+    return kp
+
+
+def shade(img, x1, y1, x2, y2, alpha=0.65):
+    x1, y1, x2, y2 = max(x1, 0), max(y1, 0), min(x2, img.shape[1]), min(y2, img.shape[0])
+    if x2 > x1 and y2 > y1:
+        img[y1:y2, x1:x2] = (img[y1:y2, x1:x2] * (1 - alpha) + 18 * alpha).astype(np.uint8)
+
+
+def corners(img, x1, y1, x2, y2, color, thick=2):
+    # only the four corners, a full box hides too much
+    n = max(int(0.22 * min(x2 - x1, y2 - y1)), 8)
+    for x, y, dx, dy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
+        cv2.line(img, (x, y), (x + dx * n, y), color, thick, cv2.LINE_AA)
+        cv2.line(img, (x, y), (x, y + dy * n), color, thick, cv2.LINE_AA)
+
+
+def label(img, text, x, y, color, taken):
+    # dark tag with a coloured edge, moved down until it does not sit on another one
+    (tw, th), _ = cv2.getTextSize(text, FONT, 0.6, 1)
+    bw, bh = tw + 18, th + 12
+    x = int(np.clip(x, 0, img.shape[1] - bw))
+    y = int(np.clip(y, 0, img.shape[0] - bh))
+    for _ in range(12):
+        hit = [r for r in taken if x < r[2] and x + bw > r[0] and y < r[3] and y + bh > r[1]]
+        if not hit:
+            break
+        y = min(max(r[3] for r in hit) + 3, img.shape[0] - bh)
+    taken.append((x, y, x + bw, y + bh))
+    shade(img, x, y, x + bw, y + bh, 0.75)
+    cv2.rectangle(img, (x, y), (x + 4, y + bh - 1), color, -1)
+    cv2.putText(img, text, (x + 11, y + th + 5), FONT, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def draw_parts(img, box, kp, states, scale, size, taken):
+    # head, hands and forearms of the main person, one label for each
+    w, h = size
+    pt = lambda x, y: (int(x * scale), int(y * scale))
+    sure = lambda j: kp[j, 2] > SURE and 0 <= kp[j, 0] < w and 0 <= kp[j, 1] < h
+    # a wrist the pose model is much less sure of than the other one is usually hidden and guessed, so i skip it
+    best = max(kp[B.L_WR, 2], kp[B.R_WR, 2])
+    sides = [(el, wr) for el, wr in ((B.L_EL, B.L_WR), (B.R_EL, B.R_WR)) if kp[wr, 2] >= best - 0.1]
+
+    st = states["T3"]
+    face = [j for j in (B.NOSE, B.L_EYE, B.R_EYE, B.L_EAR, B.R_EAR) if kp[j, 2] > B.KC]
+    if st in COLORS["T3"] and face:
+        # a tighter square than the one the classifier sees, it looks a lot cleaner
+        pts = kp[face, :2]
+        spread = float(np.linalg.norm(pts.max(0) - pts.min(0)))
+        sw = float(np.linalg.norm(kp[B.L_SH, :2] - kp[B.R_SH, :2])) if min(kp[B.L_SH, 2], kp[B.R_SH, 2]) > B.KC else 0.0
+        side = min(B.head_geometry(box, kp, w, h)[2], max(1.35 * spread, 0.45 * sw, 20.0))
+        cx, cy = pts.mean(0)
+        x1, y1 = pt(cx - side / 2, cy - 0.62 * side)
+        x2, y2 = pt(cx + side / 2, cy + 0.5 * side)
+        corners(img, x1, y1, x2, y2, COLORS["T3"][st])
+        label(img, NICE[st], x1, y1 - 30, COLORS["T3"][st], taken)
+
+    st = states["T2"]
+    arms = [(el, wr) for el, wr in sides if sure(el) and sure(wr)]
+    if st in COLORS["T2"] and arms:
+        for el, wr in arms:
+            cv2.line(img, pt(*kp[el, :2]), pt(*kp[wr, :2]), COLORS["T2"][st], 3, cv2.LINE_AA)
+            cv2.circle(img, pt(*kp[el, :2]), 5, COLORS["T2"][st], -1, cv2.LINE_AA)
+        el = max((a[0] for a in arms), key=lambda j: kp[j, 0])  # label on the arm that is more to the right
+        x, y = pt(*kp[el, :2])
+        label(img, NICE[st], x + 10, y - 14, COLORS["T2"][st], taken)
+
+    st = states["T1"]
+    hands = []
+    for el, wr in sides:
+        if sure(wr):
+            cx, cy, side = B.hand_square(kp, box, el, wr)
+            side *= 0.75
+            if all(np.hypot(cx - a, cy - b) > 0.6 * side for a, b, _, _ in hands):  # two points on one hand
+                hands.append((cx, cy, side, kp[wr, 2]))
+    if st in COLORS["T1"] and hands:
+        for cx, cy, side, _ in hands:
+            corners(img, *pt(cx - side / 2, cy - side / 2), *pt(cx + side / 2, cy + side / 2), COLORS["T1"][st])
+        cx, cy, side, _ = max(hands, key=lambda s: s[3])  # label on the surest hand
+        x, y = pt(cx - side / 2, cy + side / 2)
+        label(img, NICE[st], x, y + 6, COLORS["T1"][st], taken)
+
+
+def draw_panel(img, rows, t):
+    shade(img, 16, 16, 356, 176)
+    for j, beh in enumerate(BEHAVIOURS):
+        st = state_at(rows, beh, t)
+        y = 48 + j * 36
+        cv2.circle(img, (38, y - 7), 8, COLORS[beh].get(st, NOT_VISIBLE), -1, cv2.LINE_AA)
+        cv2.putText(img, TITLES[beh], (58, y), FONT, 0.65, (175, 175, 175), 1, cv2.LINE_AA)
+        cv2.putText(img, NICE.get(st, st), (168, y), FONT, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+
+
+def timeline_bar(rows, total, width):
+    # one named strip per behaviour, the cursor and the clock are drawn per frame
+    bar = np.full((124, width, 3), 24, np.uint8)
+    x0, x1 = 100, width - 16
+    for i, beh in enumerate(BEHAVIOURS):
+        y = 10 + i * 22
+        cv2.putText(bar, TITLES[beh], (14, y + 14), FONT, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
+        for r in rows:
+            if r["behaviour"] != beh:
+                continue
+            a = x0 + int(r["start_sec"] / total * (x1 - x0))
+            b = x0 + int(r["end_sec"] / total * (x1 - x0))
+            cv2.rectangle(bar, (a, y), (min(max(b, a + 1), x1), y + 17), COLORS[beh].get(r["state"], NOT_VISIBLE), -1)
+    return bar, x0, x1
+
+
+def clock(s):
+    return f"{int(s) // 60}:{int(s) % 60:02d}"
+
+
 def write_overlay(video, F, rows, path):
-    # boxes with ids, current T1 to T4 state as text and a timeline strip with a moving cursor
+    # panel with the four answers, labels on the main person, thin boxes on the others, timeline at the bottom
     cap, n, fps, w, h = open_video(video)
     first = int(F["start"])
     last = first + int(F["n_frames"])
     cap.set(cv2.CAP_PROP_POS_FRAMES, first)
-    scale = min(1.0, 1280 / w)
-    ow, oh = int(w * scale), int(h * scale)
-    strip_h = 4 * 14 + 4
-    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (ow, oh + strip_h))
+    scale = OUT_W / w
+    ow, oh = OUT_W, int(round(h * scale / 2)) * 2
+    total = (last - first) / fps
+    base, x0, x1 = timeline_bar(rows, total, ow)
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (ow, oh + base.shape[0]))
     if not vw.isOpened():
         raise SystemExit(f"could not open {path} for writing")
     by_frame = {}
     for r in F["trk"]:
         by_frame.setdefault(int(r[0]), []).append(r)
-    total = (last - first) / fps
-    base = draw_timeline(rows, total, ow)
+    samples = {}  # gid -> (sampled frames, record indices), both in frame order
+    for r in np.argsort(F["rec_frame"], kind="stable"):
+        frames, recs = samples.setdefault(int(F["rec_gid"][r]), ([], []))
+        frames.append(int(F["rec_frame"][r]))
+        recs.append(int(r))
+    area = lambda r: (r[4] - r[2]) * (r[5] - r[3])
+    main_id = None
     for i in range(first, last):
         ok, frame = cap.read()
         if not ok:
             break
-        frame = cv2.resize(frame, (ow, oh)) if scale < 1 else frame
+        frame = cv2.resize(frame, (ow, oh), interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
         t = (i - first) / fps
-        for r in by_frame.get(i, []):
-            x1, y1, x2, y2 = [int(v * scale) for v in r[2:6]]
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 255), 2)
-            cv2.putText(frame, f"ID {int(r[1]) % 1000000}", (x1 + 3, y1 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-        for j, beh in enumerate(BEHAVIOURS):
-            st = state_at(rows, beh, t)
-            col = COLORS[beh].get(st, NOT_VISIBLE)
-            cv2.rectangle(frame, (8, 8 + j * 30), (300, 34 + j * 30), (0, 0, 0), -1)
-            cv2.rectangle(frame, (8, 8 + j * 30), (16, 34 + j * 30), col, -1)
-            cv2.putText(frame, f"{beh} {LABELS[beh]}: {st}", (22, 28 + j * 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-        strip = base.copy()
-        x = int(np.clip(t / total * ow, 0, ow - 1))
-        cv2.line(strip, (x, 0), (x, strip_h - 1), (255, 255, 255), 2)
-        vw.write(np.vstack([frame, strip]))
+        people = by_frame.get(i, [])
+        main = None
+        if people:
+            main = max(people, key=area)
+            # stay on the same person unless somebody is clearly bigger, so the labels do not jump around
+            same = [r for r in people if int(r[1]) == main_id]
+            if same and area(main) < 1.25 * area(same[0]):
+                main = same[0]
+            main_id = int(main[1])
+        for r in people:
+            if int(r[1]) != main_id:
+                a, b, c, d = [int(v * scale) for v in r[2:6]]
+                cv2.rectangle(frame, (a, b), (c, d), (165, 165, 165), 1, cv2.LINE_AA)
+        if main is not None:
+            a, b, c, d = [int(v * scale) for v in main[2:6]]
+            corners(frame, a, b, c, d, (0, 220, 255), 3)
+            kp = keypoints_at(F, samples[main_id], i) if main_id in samples else None
+            if kp is not None:
+                states = {beh: state_at(rows, beh, t) for beh in ("T1", "T2", "T3")}
+                draw_parts(frame, main[2:6], kp, states, scale, (w, h), [(16, 16, 356, 176)])
+        draw_panel(frame, rows, t)
+        bar = base.copy()
+        x = x0 + int(np.clip(t / total, 0, 1) * (x1 - x0))
+        cv2.line(bar, (x, 4), (x, 98), (255, 255, 255), 2)
+        cv2.putText(bar, f"{clock(t)} / {clock(total)}", (x0, 116), FONT, 0.5, (210, 210, 210), 1, cv2.LINE_AA)
+        vw.write(np.vstack([frame, bar]))
     vw.release()
     cap.release()
 
@@ -400,7 +555,7 @@ def write_review(video, F, rows, scores, path, per_state=8):
     out = [cv2.copyMakeBorder(strip, 4, 4, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))]
     rec_t = (F["rec_frame"] - int(F["start"])) / fps
     for beh in BEHAVIOURS:
-        p0, vis = scores[beh]
+        _, vis = scores[beh]
         thr = B.CONFIG[beh]["vis_thr"]
         for state in B.STATES[beh]:
             ok = np.array([state_at(rows, beh, t) == state for t in rec_t]) & (vis >= thr)

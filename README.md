@@ -7,7 +7,7 @@ Takes a kitchen video and says, over time, four things about the person in view:
 - T3: `cap` or `bare_head`
 - T4: `washing` or `not_washing`
 
-Any of them can be `not_visible`, but only when nobody is detected for 8 seconds or more. The output is one CSV per video with intervals covering the whole video.
+Any of them can be `not_visible`: when nobody is detected for 8 seconds or more, or when that body part is never seen in the whole video. The output is one CSV per video with intervals covering the whole video.
 
 There are no labels, so I can't give accuracy numbers. I tuned thresholds and crop sizes on frames from 002, 003 and 004, so a new video will probably look worse.
 
@@ -34,7 +34,7 @@ python run.py --video data/002.mp4 --output outputs
 
 Writes `outputs/results/002.csv` (`video_id, behaviour, state, start_sec, end_sec, confidence`), `outputs/results/all_videos.csv` and a review image in `outputs/review/`.
 
-Useful options: `--overlay` (video with boxes and current states), `--aggregate prominent|primary|vote` (how several people become one answer, default `prominent`), `--validate` (checks a result CSV against the video), `--refresh` (ignore the cache). `run.py --help` has the rest.
+Useful options: `--overlay` (demo video with the four answers in a panel, labels on the head, hands and arms of the biggest person, thin boxes for the others and a timeline; the labels are the CSV states and the part markers are estimated from pose points), `--aggregate prominent|primary|vote` (how several people become one answer, default `prominent`), `--validate` (checks a result CSV against the video), `--refresh` (ignore the cache). `run.py --help` has the rest.
 
 Every CSV is validated before it is written: starts at 0, no gaps or overlaps, ends at the video length, allowed states only, confidence in 0..1. All four of my result files pass.
 

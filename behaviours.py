@@ -121,20 +121,25 @@ def person_regions(frame, box, kp):
     return crops, vis
 
 
+def hand_square(kp, box, el, wr):
+    # centre x, centre y and side of the square around one hand
+    body = max(box[3] - box[1], 1.0)
+    vec = kp[wr, :2] - kp[el, :2] if kp[el, 2] > KC else np.zeros(2)
+    length = float(np.linalg.norm(vec)) or 0.2 * body
+    c = kp[wr, :2] + 0.35 * vec
+    return c[0], c[1], float(np.clip(0.8 * length, 0.05 * body, 0.45 * body))
+
+
 def hand_crops(frame, kp, box):
     # one crop per hand (left, right), grey square when the wrist is missing
     # 0.8 x forearm length: 0.5 was too small for thin clear gloves on the 1080p video, wider crops
     # started to pick up the box of gloves the cook was holding
-    body = max(box[3] - box[1], 1.0)
     crops = []
     for el, wr in ((L_EL, L_WR), (R_EL, R_WR)):
         if kp[wr, 2] <= KC:
             crops.append(np.full((224, 224, 3), 114, np.uint8))
-            continue
-        vec = kp[wr, :2] - kp[el, :2] if kp[el, 2] > KC else np.zeros(2)
-        length = float(np.linalg.norm(vec)) or 0.2 * body
-        c = kp[wr, :2] + 0.35 * vec
-        crops.append(square_crop(frame, c[0], c[1], float(np.clip(0.8 * length, 0.05 * body, 0.45 * body))))
+        else:
+            crops.append(square_crop(frame, *hand_square(kp, box, el, wr)))
     return crops
 
 
@@ -449,6 +454,8 @@ def to_intervals(beh, frames, p0, hidden, F, min_seg_s=2.0):
     # contiguous intervals from 0 to the end of the video, p0 = P(state 0) per sampled frame
     fps, step = float(F["fps"]), int(F["step"])
     s0, s1 = STATES[beh]
+    if not np.isfinite(p0).any():
+        hidden = np.ones(len(p0), bool)  # never judged anywhere in the video, so I claim neither state
     state = np.where(fill_gaps(p0) > 0.5, 0, 1)  # a tie means no evidence and goes to the second state
     state = merge_short(state, max(1, int(round(min_seg_s * fps / step))))
     label = np.array([s0, s1, "not_visible"], dtype=object)[np.where(hidden, 2, state)]
